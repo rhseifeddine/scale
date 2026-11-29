@@ -506,39 +506,118 @@ class NoMenuTextField(MDTextField):
 class SmartTextField(MDTextField):
 
     def __init__(self, **kwargs):
-        self._raw_text = ''
+        kwargs.setdefault('font_name', 'ArabicFont')
+        kwargs.setdefault('font_name_hint_text', 'ArabicFont')
+        kwargs.setdefault('keyboard_suggestions', False)
+        self._raw_text = str(kwargs.get('text', '') or '')
+        self._updating_display = False
+        self._cursor_ev = None
         self.base_direction = 'ltr'
         self.halign = 'left'
         super().__init__(**kwargs)
         self.font_name = 'ArabicFont'
         self.font_name_hint_text = 'ArabicFont'
         self.keyboard_suggestions = False
-        if self.text:
-            self._raw_text = self.text
+        if self._raw_text:
             self._update_display()
+        Clock.schedule_once(self._sync_hint_position, 0)
+
+    def _apply_input_filter(self, substring: str, from_undo: bool = False) -> str:
+        flt = getattr(self, 'input_filter', None)
+        if not flt or not substring:
+            return substring
+        if callable(flt):
+            return flt(substring, from_undo)
+        if flt == 'int':
+            allowed = '0123456789' if self._raw_text else '-0123456789'
+            return ''.join(ch for ch in substring if ch in allowed)
+        if flt == 'float':
+            out = []
+            has_dot = '.' in self._raw_text
+            for idx, ch in enumerate(substring):
+                if ch in '0123456789':
+                    out.append(ch)
+                elif ch == '.' and not has_dot:
+                    out.append(ch)
+                    has_dot = True
+                elif ch == '-' and not self._raw_text and idx == 0 and not out:
+                    out.append(ch)
+            return ''.join(out)
+        return substring
 
     def set_raw_value(self, value: str):
-        self._raw_text = str(value or '')
-        self._update_display()
+        raw = str(value or '')
+        if not self.password and getattr(self, 'input_filter', None):
+            prev = self._raw_text
+            self._raw_text = ''
+            raw = self._apply_input_filter(raw, False)
+            self._raw_text = prev
+        self._raw_text = raw
+        if self.password:
+            self._updating_display = True
+            try:
+                self.text = self._raw_text
+            finally:
+                self._updating_display = False
+            Clock.schedule_once(self._sync_hint_position, 0)
+        else:
+            self._update_display()
 
     def insert_text(self, substring, from_undo=False):
-        if not substring:
+        if self.password:
+            self._raw_text += substring
+            super().insert_text(substring, from_undo=from_undo)
             return
-        self._raw_text += substring
+        filtered = self._apply_input_filter(substring, from_undo)
+        if not filtered:
+            return
+        self._raw_text += filtered
         self._update_display()
 
     def do_backspace(self, from_undo=False, mode='bkspc'):
+        if self.password:
+            if self._raw_text:
+                self._raw_text = self._raw_text[:-1]
+            super().do_backspace(from_undo=from_undo, mode=mode)
+            return
         if not self._raw_text:
             return
         self._raw_text = self._raw_text[:-1]
         self._update_display()
 
     def _update_display(self):
-        self.text = ar_visual(self._raw_text, _INPUT_RESHAPER) if self._raw_text else ''
-        self._update_alignment(self._raw_text)
-        Clock.schedule_once(self._set_cursor_to_end, 0)
+        self._updating_display = True
+        try:
+            self.text = ar_visual(self._raw_text, _INPUT_RESHAPER) if self._raw_text else ''
+            self._update_alignment(self._raw_text)
+        finally:
+            self._updating_display = False
+        if self._cursor_ev:
+            self._cursor_ev.cancel()
+        self._cursor_ev = Clock.schedule_once(self._set_cursor_to_end, 0)
+        Clock.schedule_once(self._sync_hint_position, 0)
+
+    def _sync_hint_position(self, dt=0):
+        if self.text and not self.focus:
+            parent_on_text = getattr(super(), 'on_text', None)
+            if callable(parent_on_text):
+                parent_on_text(self, self.text)
+            set_text_fn = getattr(self, 'set_text', None)
+            if callable(set_text_fn):
+                set_text_fn(self, self.text)
+            set_labels_fn = getattr(self, 'set_objects_labels', None)
+            if callable(set_labels_fn):
+                set_labels_fn()
+
+    def on_size(self, *args):
+        parent_on_size = getattr(super(), 'on_size', None)
+        if callable(parent_on_size):
+            parent_on_size(*args)
+        if self.text:
+            Clock.schedule_once(self._sync_hint_position, 0)
 
     def _set_cursor_to_end(self, dt):
+        self._cursor_ev = None
         try:
             self.cursor = (len(self.text), 0)
         except Exception:
@@ -554,13 +633,27 @@ class SmartTextField(MDTextField):
         self.base_direction = 'rtl' if has_arabic else 'ltr'
 
     def get_value(self) -> str:
+        if self.password:
+            return self.text or self._raw_text
         if not self._raw_text and self.text:
             return self.text
         return self._raw_text
 
+    def clear(self):
+        self.set_raw_value('')
+
     def on_text(self, instance, value):
+        parent_on_text = getattr(super(), 'on_text', None)
+        if callable(parent_on_text):
+            parent_on_text(instance, value)
+        if self._updating_display:
+            return
+        if self.password:
+            self._raw_text = value or ''
+            return
         if value == '' and self._raw_text != '':
             self._raw_text = ''
+            self._update_alignment('')
 
 
 class ProductItem(RecycleDataViewBehavior, MDBoxLayout):
@@ -592,6 +685,9 @@ class ProductRecycleView(RecycleView):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.data = []
+        self.loading_lock = False
+        self._restoring_scroll = False
+        self._scroll_gen = 0
         self.do_scroll_x = False
         self.do_scroll_y = True
         self.scroll_type = ['bars', 'content']
@@ -625,6 +721,22 @@ class ProductRecycleView(RecycleView):
                 self.effect_y.velocity = max_v
             elif vel < -max_v:
                 self.effect_y.velocity = -max_v
+
+    def on_scroll_y(self, instance, value):
+        if getattr(self, '_restoring_scroll', False):
+            return
+        app = MDApp.get_running_app()
+        if not app:
+            return
+        if (
+            value <= 0.15
+            and not self.loading_lock
+            and not getattr(app, '_is_loading_more_products', False)
+            and len(self.data) >= 15
+        ):
+            if getattr(app, '_products_page_offset', 0) < len(getattr(app, '_products_list_source', [])):
+                self.loading_lock = True
+                app.load_more_products()
 
 # ===================== 5. APPLICATION PRINCIPALE ==============================
 
@@ -708,6 +820,124 @@ class ScaleApp(MDApp):
         except Exception:
             pass
 
+    def _bind_card_focus(self, card, field, excluded_widgets=()):
+        def _on_down(inst, touch):
+            if not inst.collide_point(*touch.pos):
+                return False
+            for ex in excluded_widgets:
+                if ex is not None and ex.collide_point(*touch.pos):
+                    return False
+            if not getattr(field, 'disabled', False) and not field.collide_point(*touch.pos):
+                Clock.schedule_once(lambda _dt: setattr(field, 'focus', True), 0)
+            return False
+
+        card.bind(on_touch_down=_on_down)
+
+    def _preserve_rv_scroll_on_append(self, rv, new_data: list, reset: bool):
+        if not rv:
+            return
+        rv._scroll_gen = getattr(rv, '_scroll_gen', 0) + 1
+        gen = rv._scroll_gen
+        lm = getattr(rv, 'layout_manager', None)
+
+        def _calc_h(n: int) -> float:
+            if not lm:
+                return float(n * dp(96))
+            item_h = float(lm.default_size[1] or dp(96))
+            sp = float(lm.spacing or 0)
+            pad = lm.padding or [0, 0, 0, 0]
+            pad_y = float(pad[1]) + float(pad[3]) if len(pad) >= 4 else 0.0
+            if n <= 0:
+                return pad_y
+            return pad_y + n * item_h + max(0, n - 1) * sp
+
+        if reset:
+            rv._restoring_scroll = True
+            rv.data = new_data
+            rv.refresh_from_data()
+            rv.scroll_y = 1.0
+
+            def _compute_scrollable_h() -> float:
+                if lm is None or rv.height <= 0:
+                    return 0.0
+                c_h = max(float(getattr(lm, 'height', 0) or 0), float(getattr(lm, 'minimum_height', 0) or 0))
+                if c_h <= 0 and new_data:
+                    c_h = _calc_h(len(new_data))
+                return max(0.0, c_h - float(rv.height))
+
+            def _apply_top(*_):
+                if getattr(rv, '_scroll_gen', 0) != gen:
+                    return
+                scrollable_h = _compute_scrollable_h()
+                eff = getattr(rv, 'effect_y', None)
+                if eff is not None:
+                    eff.velocity = 0.0
+                    eff.min = -scrollable_h
+                    eff.max = 0.0
+                    eff.value = -scrollable_h
+                rv.scroll_y = 1.0
+                if hasattr(rv, 'refresh_from_viewport'):
+                    rv.refresh_from_viewport()
+
+            def _release_top(*_):
+                if getattr(rv, '_scroll_gen', 0) != gen:
+                    return
+                _apply_top()
+                rv._restoring_scroll = False
+                rv.loading_lock = False
+
+            Clock.schedule_once(_apply_top, 0)
+            Clock.schedule_once(_release_top, 0.06)
+            return
+
+        if not new_data:
+            rv.loading_lock = False
+            return
+
+        old_count = len(rv.data)
+        old_sy = max(0.0, min(1.0, float(rv.scroll_y)))
+        vp_h = max(1.0, float(rv.height))
+        old_h = float(lm.height) if (lm and getattr(lm, 'height', 0) > 0) else _calc_h(old_count)
+        dist_from_top = (1.0 - old_sy) * max(0.0, old_h - vp_h)
+
+        rv._restoring_scroll = True
+        rv.data.extend(new_data)
+        est_new_h = _calc_h(len(rv.data))
+        rv.refresh_from_data()
+
+        def _apply_exact_scroll(*_):
+            if getattr(rv, '_scroll_gen', 0) != gen:
+                return
+            cur_vp_h = max(1.0, float(rv.height))
+            cur_lm = getattr(rv, 'layout_manager', None)
+            actual_h = float(cur_lm.height) if (cur_lm and getattr(cur_lm, 'height', 0) > old_h) else est_new_h
+            if actual_h <= cur_vp_h:
+                target_sy = 1.0
+                if getattr(rv, 'effect_y', None):
+                    rv.effect_y.min = 0.0
+                    rv.effect_y.max = 0.0
+                    rv.effect_y.value = 0.0
+                    rv.effect_y.velocity = 0.0
+            else:
+                scrollable_h = max(1.0, actual_h - cur_vp_h)
+                clamped_dist = max(0.0, min(scrollable_h, dist_from_top))
+                target_sy = max(0.0, min(1.0, 1.0 - (clamped_dist / scrollable_h)))
+                target_eff = -target_sy * scrollable_h
+                if getattr(rv, 'effect_y', None):
+                    rv.effect_y.min = -scrollable_h
+                    rv.effect_y.max = 0.0
+                    rv.effect_y.value = target_eff
+            rv.scroll_y = target_sy
+
+        def _release_scroll_lock(*_):
+            if getattr(rv, '_scroll_gen', 0) != gen:
+                return
+            rv._restoring_scroll = False
+            rv.loading_lock = False
+
+        Clock.schedule_once(_apply_exact_scroll, 0)
+        Clock.schedule_once(_release_scroll_lock, 0.02)
+
     def _ui_card_btn(
         self,
         text: str,
@@ -775,12 +1005,17 @@ class ScaleApp(MDApp):
             pos_hint={'center_y': 0.5},
         )
         btn._lbl = lbl
+        btn._last_fit_sig = None
         btn.add_widget(lbl)
         btn.add_widget(MDBoxLayout())
 
         def _sync_btn_fit(*_):
             if btn.width <= 0:
                 return
+            sig = (round(btn.width, 1), lbl.text)
+            if sig == btn._last_fit_sig:
+                return
+            btn._last_fit_sig = sig
             pad_x = (btn.padding[0] + btn.padding[2]) if len(btn.padding) >= 4 else (btn.padding[0] * 2)
             ico_w = (ico.width + btn.spacing) if ico is not None else 0
             max_lbl_w = max(dp(10), btn.width - pad_x - ico_w)
@@ -1304,40 +1539,91 @@ class ScaleApp(MDApp):
 
     def _build_login_screen(self):
         screen = MDScreen(name='login')
-        screen.md_bg_color = (0.92, 0.95, 0.99, 1)
+        screen.md_bg_color = (0.97, 0.95, 0.93, 1)
         layout = MDFloatLayout()
+
+        primary_brown = (0.36, 0.22, 0.14, 1)
+        accent_gold = (0.92, 0.72, 0.42, 0.95)
+        soft_border = (0.86, 0.79, 0.72, 1)
 
         top_banner = MDCard(
             size_hint=(1, 0.42),
             pos_hint={'top': 1},
             radius=[0, 0, 34, 34],
             elevation=0,
-            md_bg_color=(0.09, 0.44, 0.84, 1),
+            md_bg_color=primary_brown,
         )
         layout.add_widget(top_banner)
+
+        top_left = MDBoxLayout(
+            orientation='horizontal',
+            adaptive_size=True,
+            spacing=dp(10),
+            pos_hint={'top': 0.975, 'x': 0.04},
+        )
+        top_left.add_widget(
+            MDIcon(
+                icon='scale-balance',
+                font_size='24sp',
+                size_hint=(None, None),
+                size=(dp(26), dp(26)),
+                halign='center',
+                valign='middle',
+                pos_hint={'center_y': 0.5},
+                theme_text_color='Custom',
+                text_color=(0.96, 0.80, 0.54, 1),
+            )
+        )
+        brand_col = MDBoxLayout(
+            orientation='vertical',
+            adaptive_size=True,
+            spacing=dp(4),
+            pos_hint={'center_y': 0.5},
+        )
+        brand_col.add_widget(
+            MDLabel(
+                text='PESAGE & ÉTIQUETAGE',
+                bold=True,
+                font_size='11.5sp',
+                theme_text_color='Custom',
+                text_color=(1, 0.97, 0.92, 0.96),
+                adaptive_size=True,
+            )
+        )
+        brand_col.add_widget(
+            MDCard(
+                size_hint=(1, None),
+                height=dp(2.5),
+                radius=[dp(1.5)],
+                elevation=0,
+                md_bg_color=accent_gold,
+            )
+        )
+        top_left.add_widget(brand_col)
+        layout.add_widget(top_left)
 
         top_right = MDBoxLayout(
             orientation='horizontal',
             adaptive_size=True,
-            spacing=dp(6),
+            spacing=dp(8),
             pos_hint={'top': 0.98, 'right': 0.97},
         )
         status_pill = MDCard(
             size_hint=(None, None),
-            size=(dp(34), dp(34)),
-            radius=[17],
+            size=(dp(36), dp(36)),
+            radius=[18],
             elevation=0,
             md_bg_color=(1, 1, 1, 0.16),
-            line_color=(1, 1, 1, 0.25),
+            line_color=(1, 0.90, 0.74, 0.30),
             line_width=1,
             pos_hint={'center_y': 0.5},
         )
         s_fl = MDFloatLayout()
         self.login_status_icon = MDIcon(
             icon='circle',
-            font_size='14sp',
+            font_size='20sp',
             size_hint=(None, None),
-            size=(dp(16), dp(16)),
+            size=(dp(22), dp(22)),
             halign='center',
             valign='middle',
             pos_hint={'center_x': 0.5, 'center_y': 0.5},
@@ -1351,12 +1637,12 @@ class ScaleApp(MDApp):
             self._ui_icon_pill(
                 'cog-outline',
                 (1, 1, 1, 0.18),
-                (1, 1, 1, 1),
+                (1, 0.97, 0.92, 1),
                 on_release=lambda *_: self.open_settings_dialog(),
                 size_dp=38,
                 radius=19,
                 icon_size='21sp',
-                border_color=(1, 1, 1, 0.28),
+                border_color=(1, 0.90, 0.74, 0.32),
             )
         )
         layout.add_widget(top_right)
@@ -1365,24 +1651,24 @@ class ScaleApp(MDApp):
             orientation='vertical',
             size_hint=(0.88, None),
             adaptive_height=True,
-            pos_hint={'center_x': 0.5, 'center_y': 0.52},
-            padding=[dp(24), dp(26), dp(24), dp(24)],
+            pos_hint={'center_x': 0.5, 'center_y': 0.51},
+            padding=[dp(24), dp(24), dp(24), dp(24)],
             spacing=dp(12),
             radius=[24, 24, 24, 24],
-            elevation=3,
+            elevation=4,
             md_bg_color=(1, 1, 1, 1),
-            line_color=(0.82, 0.89, 0.98, 1),
-            line_width=1,
+            line_color=soft_border,
+            line_width=1.2,
         )
 
         icon_badge = self._ui_icon_pill(
             'scale-balance',
-            (0.90, 0.95, 1, 1),
-            (0.09, 0.44, 0.84, 1),
-            size_dp=74,
-            radius=37,
-            icon_size='40sp',
-            border_color=(0.76, 0.86, 0.98, 1),
+            (0.96, 0.92, 0.87, 1),
+            primary_brown,
+            size_dp=72,
+            radius=36,
+            icon_size='38sp',
+            border_color=(0.85, 0.74, 0.62, 1),
         )
         icon_badge.pos_hint = {'center_x': 0.5}
         card_login.add_widget(icon_badge)
@@ -1396,16 +1682,17 @@ class ScaleApp(MDApp):
                 bold=True,
                 adaptive_height=True,
                 theme_text_color='Custom',
-                text_color=(0.08, 0.16, 0.28, 1),
+                text_color=(0.20, 0.12, 0.08, 1),
             )
         )
         title_box.add_widget(
             MDLabel(
-                text='Authentification',
+                text='Espace Balance & Étiquetage',
                 halign='center',
                 font_style='Caption',
+                bold=True,
                 theme_text_color='Custom',
-                text_color=(0.40, 0.48, 0.60, 1),
+                text_color=(0.52, 0.38, 0.29, 1),
                 adaptive_height=True,
             )
         )
@@ -1414,20 +1701,20 @@ class ScaleApp(MDApp):
         user_card = MDCard(
             orientation='horizontal',
             size_hint=(1, None),
-            height=dp(56),
+            height=dp(64),
             radius=[12],
             elevation=0,
-            md_bg_color=(0.95, 0.97, 1, 1),
-            line_color=(0.80, 0.87, 0.96, 1),
+            md_bg_color=(0.99, 0.98, 0.96, 1),
+            line_color=soft_border,
             line_width=1.1,
-            padding=[dp(14), dp(2), dp(12), dp(2)],
+            padding=[dp(14), dp(8), dp(12), dp(4)],
             spacing=dp(8),
         )
         user_card.add_widget(
             MDIcon(
                 icon='account-outline',
                 theme_text_color='Custom',
-                text_color=(0.09, 0.44, 0.84, 1),
+                text_color=primary_brown,
                 font_size='22sp',
                 size_hint_x=None,
                 width=dp(24),
@@ -1438,31 +1725,36 @@ class ScaleApp(MDApp):
             hint_text='Utilisateur',
             text='ADMIN',
             mode='line',
-            active_line=False,
-            line_color_normal=(0, 0, 0, 0),
-            line_color_focus=(0, 0, 0, 0),
+            active_line=True,
+            line_color_normal=(0.70, 0.58, 0.48, 0.75),
+            line_color_focus=primary_brown,
+            text_color_normal=(0.18, 0.11, 0.07, 1),
+            text_color_focus=(0.12, 0.07, 0.04, 1),
+            hint_text_color_normal=(0.55, 0.44, 0.36, 1),
+            hint_text_color_focus=primary_brown,
             pos_hint={'center_y': 0.5},
         )
         user_card.add_widget(self.user_field)
+        self._bind_card_focus(user_card, self.user_field)
         card_login.add_widget(user_card)
 
         pass_card = MDCard(
             orientation='horizontal',
             size_hint=(1, None),
-            height=dp(56),
+            height=dp(64),
             radius=[12],
             elevation=0,
-            md_bg_color=(0.95, 0.97, 1, 1),
-            line_color=(0.80, 0.87, 0.96, 1),
+            md_bg_color=(0.99, 0.98, 0.96, 1),
+            line_color=soft_border,
             line_width=1.1,
-            padding=[dp(14), dp(2), dp(4), dp(2)],
+            padding=[dp(14), dp(8), dp(4), dp(4)],
             spacing=dp(8),
         )
         pass_card.add_widget(
             MDIcon(
                 icon='lock-outline',
                 theme_text_color='Custom',
-                text_color=(0.09, 0.44, 0.84, 1),
+                text_color=primary_brown,
                 font_size='22sp',
                 size_hint_x=None,
                 width=dp(24),
@@ -1473,34 +1765,39 @@ class ScaleApp(MDApp):
             hint_text='Mot de passe',
             password=True,
             mode='line',
-            active_line=False,
-            line_color_normal=(0, 0, 0, 0),
-            line_color_focus=(0, 0, 0, 0),
+            active_line=True,
+            line_color_normal=(0.70, 0.58, 0.48, 0.75),
+            line_color_focus=primary_brown,
+            text_color_normal=(0.18, 0.11, 0.07, 1),
+            text_color_focus=(0.12, 0.07, 0.04, 1),
+            hint_text_color_normal=(0.55, 0.44, 0.36, 1),
+            hint_text_color_focus=primary_brown,
             pos_hint={'center_y': 0.5},
         )
         self.pass_field.bind(on_text_validate=lambda *_: self.do_login(self.user_field.get_value(), self.pass_field.get_value()))
-        pass_card.add_widget(self.pass_field)
-        pass_card.add_widget(
-            MDIconButton(
-                icon='eye-off-outline',
-                theme_text_color='Secondary',
-                icon_size='20sp',
-                pos_hint={'center_y': 0.5},
-                on_release=lambda b: [
-                    setattr(self.pass_field, 'password', not self.pass_field.password),
-                    setattr(b, 'icon', 'eye-off-outline' if self.pass_field.password else 'eye-outline'),
-                ],
-            )
+        btn_eye = MDIconButton(
+            icon='eye-off-outline',
+            theme_text_color='Custom',
+            text_color=(0.52, 0.40, 0.32, 1),
+            icon_size='20sp',
+            pos_hint={'center_y': 0.5},
+            on_release=lambda b: [
+                setattr(self.pass_field, 'password', not self.pass_field.password),
+                setattr(b, 'icon', 'eye-off-outline' if self.pass_field.password else 'eye-outline'),
+            ],
         )
+        pass_card.add_widget(self.pass_field)
+        pass_card.add_widget(btn_eye)
+        self._bind_card_focus(pass_card, self.pass_field, (btn_eye,))
         card_login.add_widget(pass_card)
 
         card_login.add_widget(
             self._ui_card_btn(
                 'SE CONNECTER',
-                (0.09, 0.44, 0.84, 1),
+                primary_brown,
                 icon='login',
                 height=50,
-                font_size='16sp',
+                font_size='15.5sp',
                 elevation=2,
                 on_release=lambda *_: self.do_login(self.user_field.get_value(), self.pass_field.get_value()),
             )
@@ -1517,7 +1814,7 @@ class ScaleApp(MDApp):
                 font_style='Caption',
                 bold=True,
                 theme_text_color='Custom',
-                text_color=(0.36, 0.46, 0.60, 1),
+                text_color=(0.48, 0.36, 0.28, 1),
             )
         )
         screen.add_widget(layout)
@@ -1527,12 +1824,16 @@ class ScaleApp(MDApp):
         screen = MDScreen(name='scale')
         self.bottom_nav = MDBottomNavigation()
 
+        primary_brown = (0.36, 0.22, 0.14, 1)
+        soft_border = (0.86, 0.79, 0.72, 1)
+        warm_bg = (0.97, 0.95, 0.93, 1)
+
         tab_products = MDBottomNavigationItem(
             name='screen_products',
             text='Produits',
             icon='package-variant',
         )
-        prod_root = MDBoxLayout(orientation='vertical', md_bg_color=(0.95, 0.96, 0.98, 1))
+        prod_root = MDBoxLayout(orientation='vertical', md_bg_color=warm_bg)
 
         header_wrap = MDBoxLayout(orientation='vertical', adaptive_height=True, md_bg_color=(1, 1, 1, 1))
 
@@ -1542,7 +1843,7 @@ class ScaleApp(MDApp):
             height=dp(64),
             radius=[0, 0, 20, 20],
             elevation=3,
-            md_bg_color=(0.09, 0.44, 0.84, 1),
+            md_bg_color=primary_brown,
             padding=[dp(12), dp(8)],
             spacing=dp(10),
         )
@@ -1565,7 +1866,7 @@ class ScaleApp(MDApp):
                 bold=True,
                 font_size='18sp',
                 theme_text_color='Custom',
-                text_color=(1, 1, 1, 1),
+                text_color=(1, 0.97, 0.92, 1),
                 halign='left',
                 shorten=True,
                 size_hint_y=None,
@@ -1577,7 +1878,7 @@ class ScaleApp(MDApp):
             bold=True,
             font_size='12sp',
             theme_text_color='Custom',
-            text_color=(1, 1, 1, 0.90),
+            text_color=(0.96, 0.84, 0.66, 0.95),
             halign='left',
             shorten=True,
             size_hint_y=None,
@@ -1590,12 +1891,12 @@ class ScaleApp(MDApp):
             self._ui_icon_pill(
                 'printer-settings',
                 (1, 1, 1, 0.18),
-                (1, 1, 1, 1),
+                (1, 0.97, 0.92, 1),
                 on_release=lambda *_: self.open_sticker_settings_dialog(),
                 size_dp=40,
                 radius=20,
                 icon_size='21sp',
-                border_color=(1, 1, 1, 0.25),
+                border_color=(1, 0.90, 0.74, 0.30),
             )
         )
         header_wrap.add_widget(prod_toolbar)
@@ -1615,8 +1916,8 @@ class ScaleApp(MDApp):
             height=dp(46),
             radius=[12],
             elevation=0,
-            md_bg_color=(0.95, 0.96, 0.98, 1),
-            line_color=(0.86, 0.88, 0.93, 1),
+            md_bg_color=(0.99, 0.98, 0.96, 1),
+            line_color=soft_border,
             line_width=1,
             padding=[dp(12), 0, dp(4), 0],
             spacing=dp(6),
@@ -1625,7 +1926,8 @@ class ScaleApp(MDApp):
         search_card.add_widget(
             MDIcon(
                 icon='magnify',
-                theme_text_color='Secondary',
+                theme_text_color='Custom',
+                text_color=primary_brown,
                 font_size='20sp',
                 size_hint_x=None,
                 width=dp(22),
@@ -1635,8 +1937,13 @@ class ScaleApp(MDApp):
         self.search_box = SmartTextField(
             hint_text='Rechercher un produit...',
             mode='line',
+            active_line=False,
             line_color_normal=(0, 0, 0, 0),
             line_color_focus=(0, 0, 0, 0),
+            text_color_normal=(0.18, 0.11, 0.07, 1),
+            text_color_focus=(0.12, 0.07, 0.04, 1),
+            hint_text_color_normal=(0.55, 0.44, 0.36, 1),
+            hint_text_color_focus=primary_brown,
             pos_hint={'center_y': 0.5},
         )
         self.search_box.bind(text=self._on_search_text)
@@ -1651,9 +1958,10 @@ class ScaleApp(MDApp):
             on_release=lambda *_: self.search_box.set_raw_value(''),
         )
         search_card.add_widget(self.btn_clear_search)
+        self._bind_card_focus(search_card, self.search_box, (self.btn_clear_search,))
         search_row.add_widget(search_card)
         header_wrap.add_widget(search_row)
-        header_wrap.add_widget(MDSeparator(height=dp(1), color=(0.89, 0.91, 0.94, 1)))
+        header_wrap.add_widget(MDSeparator(height=dp(1), color=(0.90, 0.85, 0.80, 1)))
         prod_root.add_widget(header_wrap)
 
         self.rv_products = ProductRecycleView()
@@ -1668,7 +1976,7 @@ class ScaleApp(MDApp):
             text='Balance',
             icon='scale',
         )
-        weigh_root = MDBoxLayout(orientation='vertical', md_bg_color=(0.95, 0.96, 0.98, 1))
+        weigh_root = MDBoxLayout(orientation='vertical', md_bg_color=warm_bg)
 
         weigh_toolbar = MDCard(
             orientation='horizontal',
@@ -1676,7 +1984,7 @@ class ScaleApp(MDApp):
             height=dp(64),
             radius=[0, 0, 20, 20],
             elevation=3,
-            md_bg_color=(0.09, 0.44, 0.84, 1),
+            md_bg_color=primary_brown,
             padding=[dp(12), dp(8)],
             spacing=dp(10),
         )
@@ -1684,12 +1992,12 @@ class ScaleApp(MDApp):
             self._ui_icon_pill(
                 'arrow-left',
                 (1, 1, 1, 0.18),
-                (1, 1, 1, 1),
+                (1, 0.97, 0.92, 1),
                 on_release=lambda *_: self.bottom_nav.switch_tab('screen_products'),
                 size_dp=40,
                 radius=20,
                 icon_size='21sp',
-                border_color=(1, 1, 1, 0.25),
+                border_color=(1, 0.90, 0.74, 0.30),
             )
         )
         w_title_col = MDBoxLayout(orientation='vertical', size_hint_x=1, adaptive_height=True, spacing=dp(2), pos_hint={'center_y': 0.5})
@@ -1699,7 +2007,7 @@ class ScaleApp(MDApp):
                 bold=True,
                 font_size='18sp',
                 theme_text_color='Custom',
-                text_color=(1, 1, 1, 1),
+                text_color=(1, 0.97, 0.92, 1),
                 halign='left',
                 shorten=True,
                 size_hint_y=None,
@@ -1711,7 +2019,7 @@ class ScaleApp(MDApp):
             bold=True,
             font_size='12sp',
             theme_text_color='Custom',
-            text_color=(1, 1, 1, 0.90),
+            text_color=(0.96, 0.84, 0.66, 0.95),
             halign='left',
             shorten=True,
             size_hint_y=None,
@@ -1723,12 +2031,12 @@ class ScaleApp(MDApp):
             self._ui_icon_pill(
                 'printer-settings',
                 (1, 1, 1, 0.18),
-                (1, 1, 1, 1),
+                (1, 0.97, 0.92, 1),
                 on_release=lambda *_: self.open_sticker_settings_dialog(),
                 size_dp=40,
                 radius=20,
                 icon_size='21sp',
-                border_color=(1, 1, 1, 0.25),
+                border_color=(1, 0.90, 0.74, 0.30),
             )
         )
         weigh_root.add_widget(weigh_toolbar)
@@ -1748,12 +2056,12 @@ class ScaleApp(MDApp):
             radius=[14],
             elevation=0,
             md_bg_color=(1, 1, 1, 1),
-            line_color=(0.88, 0.90, 0.94, 1),
+            line_color=soft_border,
             line_width=1,
         )
         sel_hdr = MDBoxLayout(orientation='horizontal', size_hint_y=None, height=dp(26), spacing=dp(8))
-        sel_hdr.add_widget(self._ui_icon_pill('scale', (0.90, 0.95, 1, 1), (0.09, 0.44, 0.84, 1), size_dp=26, radius=8, icon_size='16sp'))
-        sel_hdr.add_widget(MDLabel(text='PRODUIT SÉLECTIONNÉ', font_style='Caption', bold=True, theme_text_color='Custom', text_color=(0.09, 0.44, 0.84, 1), valign='middle', size_hint_x=0.52))
+        sel_hdr.add_widget(self._ui_icon_pill('scale', (0.96, 0.92, 0.87, 1), primary_brown, size_dp=26, radius=8, icon_size='16sp'))
+        sel_hdr.add_widget(MDLabel(text='PRODUIT SÉLECTIONNÉ', font_style='Caption', bold=True, theme_text_color='Custom', text_color=primary_brown, valign='middle', size_hint_x=0.52))
         self.lbl_price_unit = MDLabel(
             text='0.00 DA / kg',
             halign='right',
@@ -1766,7 +2074,7 @@ class ScaleApp(MDApp):
         )
         sel_hdr.add_widget(self.lbl_price_unit)
         sel_card.add_widget(sel_hdr)
-        sel_card.add_widget(MDSeparator(height=dp(1), color=(0.90, 0.92, 0.95, 1)))
+        sel_card.add_widget(MDSeparator(height=dp(1), color=(0.90, 0.86, 0.82, 1)))
         self.lbl_name = MDLabel(
             text='---',
             halign='center',
@@ -1775,7 +2083,7 @@ class ScaleApp(MDApp):
             bold=True,
             font_name='ArabicFont',
             theme_text_color='Custom',
-            text_color=(0.1, 0.12, 0.16, 1),
+            text_color=(0.18, 0.11, 0.07, 1),
             max_lines=2,
             size_hint_y=None,
             height=dp(44),
@@ -1821,8 +2129,8 @@ class ScaleApp(MDApp):
             orientation='vertical',
             radius=[14],
             elevation=0,
-            md_bg_color=(0.94, 0.97, 1, 1),
-            line_color=(0.76, 0.85, 0.96, 1),
+            md_bg_color=(0.98, 0.95, 0.90, 1),
+            line_color=(0.85, 0.74, 0.62, 1),
             line_width=1.1,
             padding=[dp(10), dp(6)],
             spacing=dp(2),
@@ -1834,7 +2142,7 @@ class ScaleApp(MDApp):
                 font_style='Caption',
                 bold=True,
                 theme_text_color='Custom',
-                text_color=(0.1, 0.4, 0.75, 1),
+                text_color=primary_brown,
                 size_hint_y=None,
                 height=dp(16),
             )
@@ -1907,7 +2215,7 @@ class ScaleApp(MDApp):
             else:
                 key_card = MDCard(
                     md_bg_color=(1, 1, 1, 1),
-                    line_color=(0.88, 0.90, 0.94, 1),
+                    line_color=soft_border,
                     line_width=1,
                     radius=[12],
                     elevation=0,
@@ -1922,7 +2230,7 @@ class ScaleApp(MDApp):
                         font_size='23sp',
                         bold=True,
                         theme_text_color='Custom',
-                        text_color=(0.12, 0.14, 0.18, 1),
+                        text_color=(0.18, 0.11, 0.07, 1),
                     )
                 )
                 keypad.add_widget(key_card)
@@ -1949,15 +2257,187 @@ class ScaleApp(MDApp):
         screen.add_widget(self.bottom_nav)
         return screen
 
+    def show_activation_dialog(self, trial_expired=True, days_left=0):
+        self._activation_trial_expired = bool(trial_expired)
+        device_id = get_device_id()
+
+        wrapper = MDBoxLayout(
+            orientation='vertical',
+            size_hint_y=None,
+            height=min(dp(560), Window.height * 0.84),
+            padding=0,
+        )
+        scroll = MDScrollView(size_hint_y=1, bar_width=dp(3))
+        content = MDBoxLayout(
+            orientation='vertical',
+            spacing=dp(11),
+            size_hint_y=None,
+            adaptive_height=True,
+            padding=[0, dp(2), 0, dp(4)],
+        )
+
+        icon_name = 'shield-lock' if trial_expired else 'shield-check'
+        icon_col = (0.82, 0.12, 0.12, 1) if trial_expired else (0.09, 0.44, 0.84, 1)
+        badge_bg = (1, 0.92, 0.92, 1) if trial_expired else (0.90, 0.95, 1, 1)
+
+        badge = self._ui_icon_pill(icon_name, badge_bg, icon_col, size_dp=66, radius=33, icon_size='34sp')
+        badge.pos_hint = {'center_x': 0.5}
+        content.add_widget(badge)
+
+        if trial_expired:
+            t_txt = "Période d'essai terminée"
+            s_txt = "L'application est verrouillée.\nVeuillez saisir votre clé d'activation pour continuer."
+            t_col = (0.80, 0.12, 0.12, 1)
+        else:
+            t_txt = f'Essai : {days_left} jour(s) restant(s)'
+            s_txt = "Profitez de votre essai gratuit ou activez l'application dès maintenant."
+            t_col = (0.09, 0.44, 0.84, 1)
+
+        hdr_box = MDBoxLayout(orientation='vertical', spacing=dp(4), adaptive_height=True)
+        hdr_box.add_widget(MDLabel(text=t_txt, halign='center', font_style='H6', bold=True, theme_text_color='Custom', text_color=t_col, adaptive_height=True))
+        hdr_box.add_widget(MDLabel(text=s_txt, halign='center', font_style='Caption', theme_text_color='Secondary', adaptive_height=True))
+        content.add_widget(hdr_box)
+
+        id_card = MDCard(
+            orientation='vertical',
+            radius=[12],
+            padding=[dp(12), dp(10)],
+            md_bg_color=(0.95, 0.97, 1, 1),
+            line_color=(0.82, 0.88, 0.96, 1),
+            line_width=1,
+            elevation=0,
+            size_hint_y=None,
+            adaptive_height=True,
+            spacing=dp(4),
+        )
+        id_card.add_widget(MDLabel(text="ID de l'appareil :", halign='left', font_style='Caption', bold=True, theme_text_color='Secondary', adaptive_height=True))
+        id_row = MDBoxLayout(orientation='horizontal', spacing=dp(8), size_hint_y=None, height=dp(40))
+        id_row.add_widget(MDTextField(text=device_id, readonly=True, font_size='15sp', mode='line', active_line=False, line_color_normal=(0, 0, 0, 0), size_hint_x=1, pos_hint={'center_y': 0.5}))
+        id_row.add_widget(
+            self._ui_icon_pill(
+                'content-copy',
+                (0.86, 0.92, 1, 1),
+                (0.09, 0.44, 0.84, 1),
+                on_release=lambda *_: [Clipboard.copy(device_id), self.notify('Copié dans le presse-papiers', 'success')],
+                size_dp=38,
+                icon_size='19sp',
+            )
+        )
+        id_card.add_widget(id_row)
+        content.add_widget(id_card)
+
+        key_card = MDCard(
+            orientation='horizontal',
+            size_hint=(1, None),
+            height=dp(58),
+            radius=[12],
+            elevation=0,
+            md_bg_color=(0.97, 0.98, 0.99, 1),
+            line_color=(0.86, 0.88, 0.93, 1),
+            line_width=1,
+            padding=[dp(12), 0, dp(8), 0],
+            spacing=dp(8),
+        )
+        self.field_key = NoMenuTextField(
+            hint_text='Saisir la clé de licence',
+            mode='line',
+            line_color_normal=(0, 0, 0, 0),
+            line_color_focus=(0, 0, 0, 0),
+            size_hint_x=1,
+            pos_hint={'center_y': 0.5},
+        )
+        btn_paste_key = self._ui_icon_pill(
+            'content-paste',
+            (0.91, 0.95, 1, 1),
+            (0.09, 0.44, 0.84, 1),
+            on_release=lambda *_: setattr(self.field_key, 'text', Clipboard.paste()),
+            size_dp=38,
+            icon_size='19sp',
+        )
+        key_card.add_widget(self.field_key)
+        key_card.add_widget(btn_paste_key)
+        self._bind_card_focus(key_card, self.field_key, (btn_paste_key,))
+        content.add_widget(key_card)
+
+        content.add_widget(
+            self._ui_card_btn(
+                "ACTIVER L'APPLICATION",
+                (0.0, 0.62, 0.25, 1),
+                icon='check-decagram',
+                height=50,
+                font_size='15sp',
+                elevation=1,
+                on_release=lambda *_: self.validate_activation(self.field_key.text, self.activation_dialog_ref),
+            )
+        )
+
+        class _OnlineActCard(MDCard):
+            text = StringProperty("Demander l'activation en ligne")
+            icon = StringProperty('earth')
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.orientation = 'horizontal'
+                self.size_hint = (1, None)
+                self.height = dp(48)
+                self.radius = [12]
+                self.elevation = 0
+                self.md_bg_color = (0.09, 0.44, 0.84, 1)
+                self.ripple_behavior = True
+                self.spacing = dp(8)
+                self.padding = [dp(10), 0]
+
+                self._ico = MDIcon(icon=self.icon, theme_text_color='Custom', text_color=(1, 1, 1, 1), font_size='20sp', size_hint_x=None, width=dp(22), pos_hint={'center_y': 0.5})
+                self._lbl = MDLabel(text=self.text, bold=True, font_size='14sp', theme_text_color='Custom', text_color=(1, 1, 1, 1), adaptive_width=True, shorten=True, pos_hint={'center_y': 0.5})
+                self.add_widget(MDBoxLayout())
+                self.add_widget(self._ico)
+                self.add_widget(self._lbl)
+                self.add_widget(MDBoxLayout())
+                self.bind(
+                    text=lambda inst, val: setattr(self._lbl, 'text', val),
+                    icon=lambda inst, val: setattr(self._ico, 'icon', val),
+                    disabled=lambda inst, val: setattr(self, 'opacity', 0.65 if val else 1.0),
+                )
+
+        self.online_act_btn = _OnlineActCard(on_release=self.request_online_activation_mobile)
+        content.add_widget(self.online_act_btn)
+
+        if not trial_expired:
+            content.add_widget(
+                self._ui_card_btn(
+                    "Continuer l'essai gratuit",
+                    (0.92, 0.94, 0.97, 1),
+                    text_color=(0.09, 0.44, 0.84, 1),
+                    height=44,
+                    font_size='13.5sp',
+                    on_release=lambda *_: self.continue_trial(self.activation_dialog_ref),
+                )
+            )
+
+        scroll.add_widget(content)
+        wrapper.add_widget(scroll)
+
+        self.activation_dialog_ref = MDDialog(
+            title='',
+            type='custom',
+            content_cls=wrapper,
+            size_hint=(0.94, None),
+            auto_dismiss=False,
+            radius=[20, 20, 20, 20],
+            buttons=[],
+        )
+        self._fit_dialog(self.activation_dialog_ref, top_pad=14, side_pad=14, bottom_pad=14, spacer_top=0)
+        self.activation_dialog_ref.open()
+
     def _style_bottom_nav(self, dt=0):
         nav = getattr(self, 'bottom_nav', None)
         if not nav or 'tab_bar' not in getattr(nav, 'ids', {}):
             return
         try:
             nav.panel_color = (1, 1, 1, 1)
-            nav.selected_color_background = (0.90, 0.95, 1, 1)
-            nav.text_color_active = (0.09, 0.44, 0.84, 1)
-            nav.text_color_normal = (0.42, 0.46, 0.54, 1)
+            nav.selected_color_background = (0.96, 0.91, 0.85, 1)
+            nav.text_color_active = (0.36, 0.22, 0.14, 1)
+            nav.text_color_normal = (0.50, 0.43, 0.38, 1)
             nav.font_name = 'ArabicFont'
         except Exception:
             pass
@@ -2078,16 +2558,57 @@ class ScaleApp(MDApp):
             pwd = creds.get('password', '')
             self.user_field.set_raw_value(user)
             self.pass_field.set_raw_value(pwd)
+            Clock.schedule_once(self.user_field._sync_hint_position, 0)
+            Clock.schedule_once(self.pass_field._sync_hint_position, 0)
             if user:
                 Clock.schedule_once(lambda _dt: self.do_login(user, pwd), 0.5)
 
+    def on_pause(self):
+        return True
+
+    def on_resume(self):
+        if platform == 'android':
+            try:
+                from android.runnable import run_on_ui_thread
+                from jnius import autoclass
+
+                @run_on_ui_thread
+                def _keep_screen():
+                    try:
+                        PythonActivity = autoclass('org.kivy.android.PythonActivity')
+                        PythonActivity.mActivity.getWindow().addFlags(128)
+                    except Exception:
+                        pass
+
+                _keep_screen()
+            except Exception:
+                pass
+        self.check_server_heartbeat(0)
+        if getattr(self, 'sm', None) and self.sm.current == 'scale' and self.is_connected and not self._is_fetching_products:
+            self.fetch_products(force_refresh=False)
+        return True
+
     def on_stop(self):
-        if self._heartbeat_event:
-            self._heartbeat_event.cancel()
-            self._heartbeat_event = None
-        if self._auto_refresh_event:
-            self._auto_refresh_event.cancel()
-            self._auto_refresh_event = None
+        for ev_attr in ('_heartbeat_event', '_auto_refresh_event', '_notify_event', '_search_event'):
+            ev = getattr(self, ev_attr, None)
+            if ev is not None:
+                try:
+                    ev.cancel()
+                except Exception:
+                    pass
+                setattr(self, ev_attr, None)
+        if self._heartbeat_session is not None:
+            try:
+                self._heartbeat_session.close()
+            except Exception:
+                pass
+            self._heartbeat_session = None
+        sess = getattr(self._thread_local, 'session', None)
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:
+                pass
         try:
             self._img_pool.shutdown(wait=False)
         except Exception:
@@ -2575,178 +3096,6 @@ class ScaleApp(MDApp):
                 self.notify('Clé invalide. Veuillez vérifier.', 'error')
         except Exception as e:
             self.notify(f"Erreur lors de l'activation: {e}", 'error')
-
-    def show_activation_dialog(self, trial_expired=True, days_left=0):
-        self._activation_trial_expired = bool(trial_expired)
-        device_id = get_device_id()
-
-        wrapper = MDBoxLayout(
-            orientation='vertical',
-            size_hint_y=None,
-            height=min(dp(560), Window.height * 0.84),
-            padding=0,
-        )
-        scroll = MDScrollView(size_hint_y=1, bar_width=dp(3))
-        content = MDBoxLayout(
-            orientation='vertical',
-            spacing=dp(11),
-            size_hint_y=None,
-            adaptive_height=True,
-            padding=[0, dp(2), 0, dp(4)],
-        )
-
-        icon_name = 'shield-lock' if trial_expired else 'shield-check'
-        icon_col = (0.82, 0.12, 0.12, 1) if trial_expired else (0.09, 0.44, 0.84, 1)
-        badge_bg = (1, 0.92, 0.92, 1) if trial_expired else (0.90, 0.95, 1, 1)
-
-        badge = self._ui_icon_pill(icon_name, badge_bg, icon_col, size_dp=66, radius=33, icon_size='34sp')
-        badge.pos_hint = {'center_x': 0.5}
-        content.add_widget(badge)
-
-        if trial_expired:
-            t_txt = "Période d'essai terminée"
-            s_txt = "L'application est verrouillée.\nVeuillez saisir votre clé d'activation pour continuer."
-            t_col = (0.80, 0.12, 0.12, 1)
-        else:
-            t_txt = f'Essai : {days_left} jour(s) restant(s)'
-            s_txt = "Profitez de votre essai gratuit ou activez l'application dès maintenant."
-            t_col = (0.09, 0.44, 0.84, 1)
-
-        hdr_box = MDBoxLayout(orientation='vertical', spacing=dp(4), adaptive_height=True)
-        hdr_box.add_widget(MDLabel(text=t_txt, halign='center', font_style='H6', bold=True, theme_text_color='Custom', text_color=t_col, adaptive_height=True))
-        hdr_box.add_widget(MDLabel(text=s_txt, halign='center', font_style='Caption', theme_text_color='Secondary', adaptive_height=True))
-        content.add_widget(hdr_box)
-
-        id_card = MDCard(
-            orientation='vertical',
-            radius=[12],
-            padding=[dp(12), dp(10)],
-            md_bg_color=(0.95, 0.97, 1, 1),
-            line_color=(0.82, 0.88, 0.96, 1),
-            line_width=1,
-            elevation=0,
-            size_hint_y=None,
-            adaptive_height=True,
-            spacing=dp(4),
-        )
-        id_card.add_widget(MDLabel(text="ID de l'appareil :", halign='left', font_style='Caption', bold=True, theme_text_color='Secondary', adaptive_height=True))
-        id_row = MDBoxLayout(orientation='horizontal', spacing=dp(8), size_hint_y=None, height=dp(40))
-        id_row.add_widget(MDTextField(text=device_id, readonly=True, font_size='15sp', mode='line', active_line=False, line_color_normal=(0, 0, 0, 0), size_hint_x=1, pos_hint={'center_y': 0.5}))
-        id_row.add_widget(
-            self._ui_icon_pill(
-                'content-copy',
-                (0.86, 0.92, 1, 1),
-                (0.09, 0.44, 0.84, 1),
-                on_release=lambda *_: [Clipboard.copy(device_id), self.notify('Copié dans le presse-papiers', 'success')],
-                size_dp=38,
-                icon_size='19sp',
-            )
-        )
-        id_card.add_widget(id_row)
-        content.add_widget(id_card)
-
-        key_card = MDCard(
-            orientation='horizontal',
-            size_hint=(1, None),
-            height=dp(58),
-            radius=[12],
-            elevation=0,
-            md_bg_color=(0.97, 0.98, 0.99, 1),
-            line_color=(0.86, 0.88, 0.93, 1),
-            line_width=1,
-            padding=[dp(12), 0, dp(8), 0],
-            spacing=dp(8),
-        )
-        self.field_key = NoMenuTextField(
-            hint_text='Saisir la clé de licence',
-            mode='line',
-            line_color_normal=(0, 0, 0, 0),
-            line_color_focus=(0, 0, 0, 0),
-            size_hint_x=1,
-            pos_hint={'center_y': 0.5},
-        )
-        key_card.add_widget(self.field_key)
-        key_card.add_widget(
-            self._ui_icon_pill(
-                'content-paste',
-                (0.91, 0.95, 1, 1),
-                (0.09, 0.44, 0.84, 1),
-                on_release=lambda *_: setattr(self.field_key, 'text', Clipboard.paste()),
-                size_dp=38,
-                icon_size='19sp',
-            )
-        )
-        content.add_widget(key_card)
-
-        content.add_widget(
-            self._ui_card_btn(
-                "ACTIVER L'APPLICATION",
-                (0.0, 0.62, 0.25, 1),
-                icon='check-decagram',
-                height=50,
-                font_size='15sp',
-                elevation=1,
-                on_release=lambda *_: self.validate_activation(self.field_key.text, self.activation_dialog_ref),
-            )
-        )
-
-        class _OnlineActCard(MDCard):
-            text = StringProperty("Demander l'activation en ligne")
-            icon = StringProperty('earth')
-
-            def __init__(self, **kwargs):
-                super().__init__(**kwargs)
-                self.orientation = 'horizontal'
-                self.size_hint = (1, None)
-                self.height = dp(48)
-                self.radius = [12]
-                self.elevation = 0
-                self.md_bg_color = (0.09, 0.44, 0.84, 1)
-                self.ripple_behavior = True
-                self.spacing = dp(8)
-                self.padding = [dp(10), 0]
-
-                self._ico = MDIcon(icon=self.icon, theme_text_color='Custom', text_color=(1, 1, 1, 1), font_size='20sp', size_hint_x=None, width=dp(22), pos_hint={'center_y': 0.5})
-                self._lbl = MDLabel(text=self.text, bold=True, font_size='14sp', theme_text_color='Custom', text_color=(1, 1, 1, 1), adaptive_width=True, shorten=True, pos_hint={'center_y': 0.5})
-                self.add_widget(MDBoxLayout())
-                self.add_widget(self._ico)
-                self.add_widget(self._lbl)
-                self.add_widget(MDBoxLayout())
-                self.bind(
-                    text=lambda inst, val: setattr(self._lbl, 'text', val),
-                    icon=lambda inst, val: setattr(self._ico, 'icon', val),
-                    disabled=lambda inst, val: setattr(self, 'opacity', 0.65 if val else 1.0),
-                )
-
-        self.online_act_btn = _OnlineActCard(on_release=self.request_online_activation_mobile)
-        content.add_widget(self.online_act_btn)
-
-        if not trial_expired:
-            content.add_widget(
-                self._ui_card_btn(
-                    "Continuer l'essai gratuit",
-                    (0.92, 0.94, 0.97, 1),
-                    text_color=(0.09, 0.44, 0.84, 1),
-                    height=44,
-                    font_size='13.5sp',
-                    on_release=lambda *_: self.continue_trial(self.activation_dialog_ref),
-                )
-            )
-
-        scroll.add_widget(content)
-        wrapper.add_widget(scroll)
-
-        self.activation_dialog_ref = MDDialog(
-            title='',
-            type='custom',
-            content_cls=wrapper,
-            size_hint=(0.94, None),
-            auto_dismiss=False,
-            radius=[20, 20, 20, 20],
-            buttons=[],
-        )
-        self._fit_dialog(self.activation_dialog_ref, top_pad=14, side_pad=14, bottom_pad=14, spacer_top=0)
-        self.activation_dialog_ref.open()
 
     def request_online_activation_mobile(self, instance=None):
         if self.online_act_btn.disabled:
@@ -3413,6 +3762,13 @@ class ScaleApp(MDApp):
         self._is_fetching_products = False
         self.selected_product = None
         self.clear_weight()
+        if self.store and self.store.exists('credentials'):
+            try:
+                self.store.delete('credentials')
+            except Exception:
+                pass
+        if getattr(self, 'pass_field', None):
+            self.pass_field.clear()
         if getattr(self, 'lbl_name', None):
             self.lbl_name.text = '---'
         if getattr(self, 'lbl_price_unit', None):
@@ -3491,223 +3847,6 @@ class ScaleApp(MDApp):
                 'ref': str(p.get('ref', '') or ''),
             })
         return weighable
-
-    def _append_products_to_rv(self, new_weighable: list):
-        if not new_weighable or not getattr(self, 'rv_products', None):
-            return
-
-        existing_ids = {str(p.get('id', '')) for p in self.all_products}
-        unique_new = []
-        for p in new_weighable:
-            pid = str(p.get('id', ''))
-            if pid not in existing_ids:
-                existing_ids.add(pid)
-                unique_new.append(p)
-        if not unique_new:
-            return
-
-        self.all_products.extend(unique_new)
-
-        search_txt = self.search_box.get_value() if getattr(self, 'search_box', None) else ''
-        if search_txt:
-            q = search_txt.lower().strip()
-            tokens = q.split()
-            visible_new = [
-                p for p in unique_new
-                if q in p.get('ref', '').lower() or all(tok in p['name'].lower() for tok in tokens)
-            ]
-        else:
-            visible_new = unique_new
-
-        if getattr(self, 'lbl_prod_subtitle', None):
-            total_shown = len(self.rv_products.data) + len(visible_new)
-            self.lbl_prod_subtitle.text = f'{total_shown} produit(s) • Sync...'
-
-        if not visible_new:
-            return
-
-        new_rows = [
-            {
-                'text_name': ar_visual(p['name']),
-                'text_price': f"{p['price']:.2f} DA",
-                'text_unit': ar_visual(str(p.get('unit', 'KG')).strip().upper() or 'KG'),
-                'image_url': self.get_cached_image_url(p.get('image', '')),
-                'product_data': p,
-            }
-            for p in visible_new
-        ]
-
-        rv = self.rv_products
-        if not rv.data:
-            rv.data = new_rows
-            rv.refresh_from_data()
-            rv.scroll_y = 1.0
-            return
-
-        old_sy = max(0.0, min(1.0, float(rv.scroll_y)))
-        vp_h = max(1.0, float(rv.height))
-        lm = getattr(rv, 'layout_manager', None)
-        old_h = float(getattr(lm, 'height', 0) or 0) if lm else 0.0
-        dist_from_top = (1.0 - old_sy) * max(0.0, old_h - vp_h)
-
-        rv.data.extend(new_rows)
-        rv.refresh_from_data()
-
-        def _keep_scroll(_dt):
-            if old_h <= vp_h:
-                return
-            cur_lm = getattr(rv, 'layout_manager', None)
-            new_h = float(getattr(cur_lm, 'height', 0) or 0) if cur_lm else old_h
-            if new_h > vp_h:
-                scrollable_h = max(1.0, new_h - vp_h)
-                clamped_dist = max(0.0, min(scrollable_h, dist_from_top))
-                rv.scroll_y = max(0.0, min(1.0, 1.0 - (clamped_dist / scrollable_h)))
-
-        Clock.schedule_once(_keep_scroll, 0)
-
-    def fetch_products(self, force_refresh: bool = False):
-        if force_refresh:
-            now = time.time()
-            if now - getattr(self, '_last_refresh_click_time', 0) < 1.2:
-                return
-            self._last_refresh_click_time = now
-        elif self._is_fetching_products:
-            return
-
-        self._fetch_seq += 1
-        seq = self._fetch_seq
-
-        if not force_refresh and not self.all_products:
-            cached_items, is_expired = self._get_valid_cached_products()
-            if is_expired:
-                self._clear_products_cache()
-            elif cached_items:
-                self._apply_weighable_products(cached_items, prune_images=False)
-
-        has_visible_list = bool(self.all_products)
-        stream_to_ui = not has_visible_list
-
-        if not has_visible_list and getattr(self, 'lbl_prod_subtitle', None):
-            self.lbl_prod_subtitle.text = 'Chargement des produits...'
-
-        self._is_fetching_products = True
-
-        encoded_user = ''
-        if self.store and self.store.exists('credentials'):
-            u_name = str(self.store.get('credentials').get('username', '') or '').strip()
-            if u_name:
-                encoded_user = f'&username={urllib.parse.quote(u_name)}'
-
-        def _fetch_page(offset_val: int, page_limit: int):
-            return self._api_request_sync(
-                f'/api/products?offset={offset_val}&limit={page_limit}{encoded_user}',
-                method='GET',
-            )
-
-        def _worker():
-            collected_weighable = []
-            page_limit = 200
-            last_error = None
-
-            try:
-                ok, res, err_msg, _ = _fetch_page(0, page_limit)
-                if seq != self._fetch_seq:
-                    return
-                if not ok:
-                    last_error = err_msg
-                else:
-                    if isinstance(res, dict):
-                        total_count = int(res.get('total') or 0)
-                        first_items = res.get('data')
-                        if not isinstance(first_items, list):
-                            first_items = res.get('products') if isinstance(res.get('products'), list) else []
-                    elif isinstance(res, list):
-                        first_items = res
-                        total_count = len(first_items)
-                    else:
-                        first_items = []
-                        total_count = 0
-
-                    first_weighable = self._extract_weighable_products(first_items)
-                    collected_weighable.extend(first_weighable)
-
-                    if stream_to_ui and first_weighable:
-                        Clock.schedule_once(
-                            lambda _dt, items=list(first_weighable), s=seq: (
-                                self._append_products_to_rv(items) if s == self._fetch_seq else None
-                            ),
-                            0,
-                        )
-
-                    if len(first_items) >= page_limit and total_count > page_limit and seq == self._fetch_seq:
-                        offsets = list(range(page_limit, total_count, page_limit))
-                        page_results = {}
-                        next_flush_idx = 0
-
-                        with ThreadPoolExecutor(max_workers=4) as pool:
-                            future_map = {pool.submit(_fetch_page, off, page_limit): off for off in offsets}
-                            for fut in as_completed(future_map):
-                                if seq != self._fetch_seq:
-                                    break
-                                off = future_map[fut]
-                                raw_page = []
-                                try:
-                                    p_ok, p_res, _, _ = fut.result()
-                                    if p_ok and isinstance(p_res, dict) and isinstance(p_res.get('data'), list):
-                                        raw_page = p_res['data']
-                                except Exception:
-                                    pass
-                                page_results[off] = self._extract_weighable_products(raw_page)
-
-                                while next_flush_idx < len(offsets) and offsets[next_flush_idx] in page_results:
-                                    cur_off = offsets[next_flush_idx]
-                                    batch_w = page_results[cur_off]
-                                    collected_weighable.extend(batch_w)
-                                    if stream_to_ui and batch_w:
-                                        Clock.schedule_once(
-                                            lambda _dt, items=list(batch_w), s=seq: (
-                                                self._append_products_to_rv(items) if s == self._fetch_seq else None
-                                            ),
-                                            0,
-                                        )
-                                    next_flush_idx += 1
-            finally:
-                def _on_done(_dt):
-                    if seq != self._fetch_seq:
-                        return
-                    self._is_fetching_products = False
-
-                    if last_error and not collected_weighable:
-                        log_crash(f'Products Fail: {last_error}', 'ERROR')
-                        if not has_visible_list:
-                            if getattr(self, 'lbl_prod_subtitle', None):
-                                self.lbl_prod_subtitle.text = 'Échec du chargement'
-                            self.show_alert('Erreur', f'Échec du chargement:\n{last_error}')
-                        else:
-                            if getattr(self, 'lbl_prod_subtitle', None):
-                                self.lbl_prod_subtitle.text = f'{len(self.all_products)} produit(s) pesable(s)'
-                        return
-
-                    self.is_connected = True
-                    seen_ids = set()
-                    dedup_weighable = []
-                    for p in collected_weighable:
-                        pid = str(p.get('id', ''))
-                        if pid not in seen_ids:
-                            seen_ids.add(pid)
-                            dedup_weighable.append(p)
-
-                    self._save_products_cache(dedup_weighable)
-                    if not stream_to_ui or dedup_weighable != self.all_products:
-                        self._apply_weighable_products(dedup_weighable, prune_images=True)
-                    else:
-                        self._prune_unused_cached_images(dedup_weighable)
-                        if getattr(self, 'lbl_prod_subtitle', None):
-                            self.lbl_prod_subtitle.text = f'{len(self.rv_products.data)} produit(s) pesable(s)'
-
-                Clock.schedule_once(_on_done, 0)
-
-        threading.Thread(target=_worker, daemon=True).start()
 
     def _download_image_async(self, img_url: str, local_path: str, filename: str):
         with self._image_lock:
@@ -3827,17 +3966,6 @@ class ScaleApp(MDApp):
         except Exception:
             pass
 
-    def _apply_weighable_products(self, weighable_items: list, prune_images: bool = True):
-        self.all_products = list(weighable_items)
-        if prune_images:
-            self._prune_unused_cached_images(self.all_products)
-
-        search_txt = self.search_box.get_value() if getattr(self, 'search_box', None) else ''
-        self.filter_products(search_txt)
-
-        if not self.all_products:
-            self.show_alert('Information', 'Aucun produit pesable trouvé (kg, g...).')
-
     def _on_search_text(self, instance, value):
         raw_q = instance.get_value() if hasattr(instance, 'get_value') else (value or '')
         has_q = bool(str(raw_q).strip())
@@ -3848,8 +3976,54 @@ class ScaleApp(MDApp):
             self._search_event.cancel()
         self._search_event = Clock.schedule_once(lambda _dt: self.filter_products(raw_q), 0.15)
 
-    def update_rv(self, products: list):
-        data = [
+    def _append_products_to_rv(self, new_weighable: list):
+        if not new_weighable or not getattr(self, 'rv_products', None):
+            return
+
+        existing_ids = {str(p.get('id', '')) for p in self.all_products}
+        unique_new = []
+        for p in new_weighable:
+            pid = str(p.get('id', ''))
+            if pid not in existing_ids:
+                existing_ids.add(pid)
+                unique_new.append(p)
+        if not unique_new:
+            return
+
+        self.all_products.extend(unique_new)
+
+        search_txt = self.search_box.get_value() if getattr(self, 'search_box', None) else ''
+        if search_txt:
+            q = search_txt.lower().strip()
+            tokens = q.split()
+            visible_new = [
+                p for p in unique_new
+                if q in p.get('ref', '').lower() or all(tok in p['name'].lower() for tok in tokens)
+            ]
+        else:
+            visible_new = unique_new
+
+        if not hasattr(self, '_products_list_source'):
+            self._products_list_source = []
+        self._products_list_source.extend(visible_new)
+
+        if getattr(self, 'lbl_prod_subtitle', None):
+            self.lbl_prod_subtitle.text = f'{len(self._products_list_source)} produit(s) • Sync...'
+
+        if not visible_new:
+            return
+
+        rv = self.rv_products
+        cur_loaded = len(rv.data)
+        if cur_loaded >= 50:
+            return
+
+        space_left = 50 - cur_loaded
+        slice_to_add = visible_new[:space_left]
+        if not slice_to_add:
+            return
+
+        new_rows = [
             {
                 'text_name': ar_visual(p['name']),
                 'text_price': f"{p['price']:.2f} DA",
@@ -3857,26 +4031,296 @@ class ScaleApp(MDApp):
                 'image_url': self.get_cached_image_url(p.get('image', '')),
                 'product_data': p,
             }
-            for p in products
+            for p in slice_to_add
         ]
+        is_reset = cur_loaded == 0
+        self._products_page_offset = cur_loaded + len(new_rows)
+        self._preserve_rv_scroll_on_append(rv, new_rows, reset=is_reset)
+
+    def fetch_products(self, force_refresh: bool = False):
+        if force_refresh:
+            now = time.time()
+            if now - getattr(self, '_last_refresh_click_time', 0) < 1.2:
+                return
+            self._last_refresh_click_time = now
+        elif self._is_fetching_products:
+            return
+
+        self._fetch_seq += 1
+        seq = self._fetch_seq
+
+        if not force_refresh and not self.all_products:
+            cached_items, is_expired = self._get_valid_cached_products()
+            if is_expired:
+                self._clear_products_cache()
+            elif cached_items:
+                self._apply_weighable_products(cached_items, prune_images=False, reset_scroll=True)
+
+        has_visible_list = bool(self.all_products)
+        stream_to_ui = not has_visible_list
+        if stream_to_ui:
+            self._products_list_source = []
+            self._products_page_offset = 0
+            self._is_loading_more_products = False
+
+        if not has_visible_list and getattr(self, 'lbl_prod_subtitle', None):
+            self.lbl_prod_subtitle.text = 'Chargement des produits...'
+
+        self._is_fetching_products = True
+
+        encoded_user = ''
+        if self.store and self.store.exists('credentials'):
+            u_name = str(self.store.get('credentials').get('username', '') or '').strip()
+            if u_name:
+                encoded_user = f'&username={urllib.parse.quote(u_name)}'
+
+        def _fetch_page(offset_val: int, page_limit: int):
+            return self._api_request_sync(
+                f'/api/products?offset={offset_val}&limit={page_limit}{encoded_user}',
+                method='GET',
+            )
+
+        def _worker():
+            collected_weighable = []
+            page_limit = 200
+            last_error = None
+
+            try:
+                ok, res, err_msg, _ = _fetch_page(0, page_limit)
+                if seq != self._fetch_seq:
+                    return
+                if not ok:
+                    last_error = err_msg
+                else:
+                    if isinstance(res, dict):
+                        total_count = int(res.get('total') or 0)
+                        first_items = res.get('data')
+                        if not isinstance(first_items, list):
+                            first_items = res.get('products') if isinstance(res.get('products'), list) else []
+                    elif isinstance(res, list):
+                        first_items = res
+                        total_count = len(first_items)
+                    else:
+                        first_items = []
+                        total_count = 0
+
+                    first_weighable = self._extract_weighable_products(first_items)
+                    collected_weighable.extend(first_weighable)
+
+                    if stream_to_ui and first_weighable:
+                        Clock.schedule_once(
+                            lambda _dt, items=list(first_weighable), s=seq: (
+                                self._append_products_to_rv(items) if s == self._fetch_seq else None
+                            ),
+                            0,
+                        )
+
+                    if len(first_items) >= page_limit and total_count > page_limit and seq == self._fetch_seq:
+                        offsets = list(range(page_limit, total_count, page_limit))
+                        page_results = {}
+                        next_flush_idx = 0
+
+                        with ThreadPoolExecutor(max_workers=4) as pool:
+                            future_map = {pool.submit(_fetch_page, off, page_limit): off for off in offsets}
+                            for fut in as_completed(future_map):
+                                if seq != self._fetch_seq:
+                                    break
+                                off = future_map[fut]
+                                raw_page = []
+                                try:
+                                    p_ok, p_res, _, _ = fut.result()
+                                    if p_ok and isinstance(p_res, dict) and isinstance(p_res.get('data'), list):
+                                        raw_page = p_res['data']
+                                except Exception:
+                                    pass
+                                page_results[off] = self._extract_weighable_products(raw_page)
+
+                                while next_flush_idx < len(offsets) and offsets[next_flush_idx] in page_results:
+                                    cur_off = offsets[next_flush_idx]
+                                    batch_w = page_results[cur_off]
+                                    collected_weighable.extend(batch_w)
+                                    if stream_to_ui and batch_w:
+                                        Clock.schedule_once(
+                                            lambda _dt, items=list(batch_w), s=seq: (
+                                                self._append_products_to_rv(items) if s == self._fetch_seq else None
+                                            ),
+                                            0,
+                                        )
+                                    next_flush_idx += 1
+            finally:
+                def _on_done(_dt):
+                    if seq != self._fetch_seq:
+                        return
+                    self._is_fetching_products = False
+
+                    if last_error and not collected_weighable:
+                        log_crash(f'Products Fail: {last_error}', 'ERROR')
+                        if not has_visible_list:
+                            if getattr(self, 'lbl_prod_subtitle', None):
+                                self.lbl_prod_subtitle.text = 'Échec du chargement'
+                            self.show_alert('Erreur', f'Échec du chargement:\n{last_error}')
+                        else:
+                            if getattr(self, 'lbl_prod_subtitle', None):
+                                total_src = len(getattr(self, '_products_list_source', self.all_products))
+                                self.lbl_prod_subtitle.text = f'{total_src} produit(s) pesable(s)'
+                        return
+
+                    self.is_connected = True
+                    seen_ids = set()
+                    dedup_weighable = []
+                    for p in collected_weighable:
+                        pid = str(p.get('id', ''))
+                        if pid not in seen_ids:
+                            seen_ids.add(pid)
+                            dedup_weighable.append(p)
+
+                    self._save_products_cache(dedup_weighable)
+                    if not stream_to_ui or dedup_weighable != self.all_products:
+                        self._apply_weighable_products(dedup_weighable, prune_images=True, reset_scroll=not has_visible_list)
+                    else:
+                        self._prune_unused_cached_images(dedup_weighable)
+                        if getattr(self, 'lbl_prod_subtitle', None):
+                            total_src = len(getattr(self, '_products_list_source', dedup_weighable))
+                            self.lbl_prod_subtitle.text = f'{total_src} produit(s) pesable(s)'
+
+                Clock.schedule_once(_on_done, 0)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_weighable_products(self, weighable_items: list, prune_images: bool = True, reset_scroll: bool = True):
+        self.all_products = list(weighable_items)
+        if prune_images:
+            self._prune_unused_cached_images(self.all_products)
+
+        search_txt = self.search_box.get_value() if getattr(self, 'search_box', None) else ''
+        self.filter_products(search_txt, reset_scroll=reset_scroll)
+
+        if not self.all_products:
+            self.show_alert('Information', 'Aucun produit pesable trouvé (kg, g...).')
+
+    def filter_products(self, text: str, reset_scroll: bool = True):
+        self._search_seq = getattr(self, '_search_seq', 0) + 1
+        seq = self._search_seq
+        products_snapshot = list(self.all_products)
+        threading.Thread(
+            target=self._search_worker,
+            args=(text, seq, products_snapshot, reset_scroll),
+            daemon=True,
+        ).start()
+
+    def _search_worker(self, text: str, search_seq: int, products_snapshot: list, reset_scroll: bool):
+        if not text or not str(text).strip():
+            filtered = products_snapshot
+        else:
+            q = str(text).lower().strip()
+            tokens = q.split()
+            filtered = [
+                p for p in products_snapshot
+                if q in p.get('ref', '').lower() or all(tok in p['name'].lower() for tok in tokens)
+            ]
+        self._apply_filtered_products(filtered, search_seq, reset_scroll=reset_scroll)
+
+    @mainthread
+    def _apply_filtered_products(self, filtered_items: list, search_seq: int, reset_scroll: bool = True):
+        if search_seq != getattr(self, '_search_seq', 0):
+            return
+        self.update_rv(filtered_items, reset_scroll=reset_scroll)
+
+    def update_rv(self, products: list, reset_scroll: bool = True):
+        if not getattr(self, 'rv_products', None):
+            return
         if getattr(self, 'lbl_prod_subtitle', None):
             self.lbl_prod_subtitle.text = f'{len(products)} produit(s) pesable(s)'
-        self.rv_products.data = data
-        self.rv_products.refresh_from_data()
 
-    def filter_products(self, text: str):
-        if not text:
-            self.update_rv(self.all_products)
+        self._products_list_source = list(products)
+        if not reset_scroll and self.rv_products.data:
+            keep_count = min(len(self._products_list_source), max(50, getattr(self, '_products_page_offset', 50)))
+            self._products_page_offset = 0
+            self._is_loading_more_products = True
+            batch = self._products_list_source[:keep_count]
+            seq = getattr(self, '_search_seq', 0)
+            threading.Thread(
+                target=self._process_product_batch_worker,
+                args=(batch, False, len(batch), seq, True),
+                daemon=True,
+            ).start()
             return
-        q = text.lower().strip()
-        tokens = q.split()
-        filtered = [
-            p for p in self.all_products
-            if q in p.get('ref', '').lower() or all(tok in p['name'].lower() for tok in tokens)
+
+        self._products_page_offset = 0
+        self._is_loading_more_products = False
+        self.rv_products.loading_lock = False
+        self.rv_products.scroll_y = 1.0
+        self.rv_products.data = []
+        self.load_more_products(reset=True)
+
+    def load_more_products(self, reset: bool = False):
+        if getattr(self, '_is_loading_more_products', False) and not reset:
+            return
+        if reset:
+            self._products_page_offset = 0
+            self._is_loading_more_products = False
+            if self.rv_products:
+                self.rv_products.loading_lock = False
+                self.rv_products.scroll_y = 1.0
+                self.rv_products.data = []
+
+        src = getattr(self, '_products_list_source', [])
+        total_items = len(src)
+        if self._products_page_offset >= total_items:
+            self._is_loading_more_products = False
+            if self.rv_products:
+                self.rv_products.loading_lock = False
+            return
+
+        self._is_loading_more_products = True
+        start = self._products_page_offset
+        end = min(start + 50, total_items)
+        batch = src[start:end]
+        seq = getattr(self, '_search_seq', 0)
+        threading.Thread(
+            target=self._process_product_batch_worker,
+            args=(batch, reset, len(batch), seq, False),
+            daemon=True,
+        ).start()
+
+    def _process_product_batch_worker(self, batch: list, reset: bool, batch_len: int, seq: int, replace_in_place: bool):
+        rv_data = [
+            {
+                'text_name': ar_visual(p['name']),
+                'text_price': f"{p['price']:.2f} DA",
+                'text_unit': ar_visual(str(p.get('unit', 'KG')).strip().upper() or 'KG'),
+                'image_url': self.get_cached_image_url(p.get('image', '')),
+                'product_data': p,
+            }
+            for p in batch
         ]
-        self.update_rv(filtered)
+        self._append_product_batch(rv_data, reset, batch_len, seq, replace_in_place)
+
+    @mainthread
+    def _append_product_batch(self, new_data: list, reset: bool, consumed_len: int, seq: int, replace_in_place: bool):
+        if seq != getattr(self, '_search_seq', 0) or not getattr(self, 'rv_products', None):
+            self._is_loading_more_products = False
+            if getattr(self, 'rv_products', None):
+                self.rv_products.loading_lock = False
+            return
+
+        if replace_in_place:
+            prev_y = max(0.0, min(1.0, float(getattr(self.rv_products, 'scroll_y', 1.0))))
+            self._products_page_offset = consumed_len
+            self.rv_products.data = new_data
+            self.rv_products.refresh_from_data()
+            Clock.schedule_once(lambda _dt: setattr(self.rv_products, 'scroll_y', prev_y), 0)
+            self.rv_products.loading_lock = False
+        else:
+            self._products_page_offset = consumed_len if reset else (self._products_page_offset + consumed_len)
+            self._preserve_rv_scroll_on_append(self.rv_products, new_data, reset=reset)
+        self._is_loading_more_products = False
 
     def select_product(self, product: dict):
+        now = time.time()
+        if now - getattr(self, '_last_prod_tap_ts', 0.0) < 0.35:
+            return
+        self._last_prod_tap_ts = now
         self.selected_product = product
         self.bottom_nav.switch_tab('screen_weigh')
         self.lbl_name.text = ar_visual(product['name'])
