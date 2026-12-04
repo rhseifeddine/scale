@@ -69,14 +69,23 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Install Android Build-Tools 34.0.0
+        run: |
+          SDK_DIR="$HOME/.buildozer/android/platform/android-sdk"
+          if [ ! -d "$SDK_DIR/build-tools/34.0.0" ]; then
+            mkdir -p "$SDK_DIR/cmdline-tools"
+            wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -O cmdtools.zip
+            unzip -qo cmdtools.zip -d "$SDK_DIR/cmdline-tools"
+            rm -rf "$SDK_DIR/cmdline-tools/latest"
+            mv "$SDK_DIR/cmdline-tools/cmdline-tools" "$SDK_DIR/cmdline-tools/latest"
+            rm -f cmdtools.zip
+            yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_DIR" --licenses || true
+            "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+          fi
+
       - name: Decode Keystore
         run: |
           echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > ${{ github.workspace }}/magpro.keystore
-
-      - name: Inject Telegram Secrets into main.py
-        run: |
-          sed -i "s/GITHUB_SECRET_TELEGRAM_BOT_TOKEN/${{ secrets.TELEGRAM_BOT_TOKEN }}/g" main.py
-          sed -i "s/GITHUB_SECRET_TELEGRAM_ADMIN_ID/${{ secrets.TELEGRAM_ADMIN_ID }}/g" main.py
 
       - name: Build and Sign Release APK
         env:
