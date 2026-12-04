@@ -82,6 +82,24 @@ jobs:
             yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_DIR" --licenses || true
             "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
           fi
+          mkdir -p "$SDK_DIR/tools/bin"
+          cat << 'EOF' > "$SDK_DIR/tools/bin/sdkmanager"
+          #!/usr/bin/env bash
+          SDK_DIR="$HOME/.buildozer/android/platform/android-sdk"
+          ARGS=()
+          for arg in "$@"; do
+            case "$arg" in
+              "build-tools;"*rc*|"build-tools;"*alpha*|"build-tools;"*beta*)
+                ARGS+=("build-tools;34.0.0")
+                ;;
+              *)
+                ARGS+=("$arg")
+                ;;
+            esac
+          done
+          exec "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" "${ARGS[@]}"
+          EOF
+          chmod +x "$SDK_DIR/tools/bin/sdkmanager"
 
       - name: Decode Keystore
         run: |
